@@ -1,0 +1,14 @@
+services:
+  exhibition:
+    build: .
+    container_name: exhibition-lighting
+    ports:
+      - "8000:8000"
+    environment:
+      APP_DB: /data/exhibition.db
+    volumes:
+      - exhibition-data:/data
+    restart: unless-stopped
+
+volumes:
+  exhibition-data:
