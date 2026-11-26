@@ -8,7 +8,8 @@
 3. 登记亮过的场次（POST /lighting-records，不带 amounts）→ 按预计用量记账，
    该场移出计划，并在同一事务内重排；
 4. 补录/更正实测（POST /lighting-records，带 amounts）→ 同场最新读数替换
-   原扣量，同事务重排；
+   原扣量，同事务重排；连续更正同一件展品、且待排场次与其他展品余量未变时，
+   首次求解后复用断点表缓存，后续更正只按新余量查表、不再搜索场次组合；
 5. 若已用量 + 剩余必开场预计用量超额：照常记账，撤下旧计划并指出超额展品。
 """
 from __future__ import annotations
@@ -20,7 +21,15 @@ from datetime import date, datetime, timezone
 from fastapi import Depends, FastAPI, HTTPException, Query
 
 from .db import connect, init_db, tx
-from .planner import EPS, select_optional_sessions
+from .planner import (
+    EPS,
+    BreakpointTable,
+    CacheKey,
+    PlanCache,
+    build_breakpoint_table,
+    cache_fingerprint,
+    select_optional_sessions,
+)
 from .schemas import (
     ExhibitIn,
     ExhibitStatus,
@@ -146,10 +155,21 @@ def _active_plan(conn: sqlite3.Connection, day: str) -> sqlite3.Row | None:
 
 # ---------------------------------------------------------------- 重排
 
-def _replan(conn: sqlite3.Connection, day: str) -> PlanResult:
-    """在事务内调用：按当前已用量重排当天计划；超额则撤下旧计划。"""
+def _replan(
+    conn: sqlite3.Connection,
+    day: str,
+    cache_view,
+    changed: set[str] | None = None,
+) -> PlanResult:
+    """在事务内调用：按当前已用量重排当天计划；超额则撤下旧计划。
+
+    changed：本次记账导致已用量发生变化的展品编码集合。恰好只有一件展品
+    变化（典型的连续更正同一件展品实测）且待排场次、其他展品余量未变时，
+    走 PlanCache 断点表查表，不再搜索场次组合；其余情形按原分支限界求解。
+    """
     exhibits = _load_exhibits(conn)
-    quotas = {c: float(e["daily_quota"]) for c, e in exhibits.items()}
+    exhibit_codes = list(exhibits)
+    quotas = {c: float(exhibits[c]["daily_quota"]) for c in exhibit_codes}
     used = _usage(conn, day)
     completed = _completed_codes(conn, day)
     remaining = [s for s in _load_sessions(conn, day) if s["code"] not in completed]
@@ -175,7 +195,25 @@ def _replan(conn: sqlite3.Connection, day: str) -> PlanResult:
             )
         return PlanResult(plan_status="withdrawn", plan=None, over_quota_exhibits=over)
 
-    chosen = select_optional_sessions(optional, {c: used.get(c, 0.0) + committed.get(c, 0.0) for c in quotas}, quotas)
+    caps = {
+        c: quotas[c] - used.get(c, 0.0) - committed.get(c, 0.0)
+        for c in exhibit_codes
+    }
+    variable = next(iter(changed)) if changed and len(changed) == 1 else None
+    if variable is not None and variable in quotas:
+        # 连续更正同一件展品：条件指纹覆盖待排场次、各件额度与其他展品已用量；
+        # 命中即按该展品新余量查表，未命中则建表（一次枚举）并暂存于事务视图。
+        fp = cache_fingerprint(day, variable, remaining, quotas, used)
+        key = CacheKey(day=day, variable=variable, fingerprint=fp)
+
+        def _build() -> BreakpointTable:
+            return build_breakpoint_table(optional, exhibit_codes, variable, caps)
+
+        table, _ = cache_view.get_or_build(key, _build)
+        chosen = table.query(caps[variable])
+    else:
+        base = {c: used.get(c, 0.0) + committed.get(c, 0.0) for c in exhibit_codes}
+        chosen = select_optional_sessions(optional, base, quotas)
 
     if current is not None:
         conn.execute(
@@ -217,6 +255,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         "亮灯记账、实测补录/更正与重排在同一事务生效。",
     )
     app.state.db_path = db_path
+    app.state.plan_cache = PlanCache()
     init_db(connect(db_path))
 
     def get_conn():
@@ -241,6 +280,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
                 )
         except sqlite3.IntegrityError:
             raise HTTPException(409, f"展品 {body.code} 已存在")
+        # 额度维度变化，所有业务日的旧断点表均失效
+        app.state.plan_cache.clear()
         return {"code": body.code, "name": body.name, "daily_quota": body.daily_quota}
 
     @app.get("/exhibits", response_model=list[ExhibitStatus], tags=["exhibits"])
@@ -270,28 +311,35 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
             if any(v < 0 for v in s.estimates.values()):
                 raise HTTPException(400, f"场次 {s.code} 预计用量不能为负")
 
-        with tx(conn):
-            existing = conn.execute(
-                "SELECT COUNT(*) AS n FROM sessions WHERE day = ?", (day,)
-            ).fetchone()["n"]
-            if existing + len(body) > MAX_SESSIONS_PER_DAY:
-                raise HTTPException(400, f"当天场次累计不得超过 {MAX_SESSIONS_PER_DAY} 场")
-            try:
-                for s in body:
-                    conn.execute(
-                        "INSERT INTO sessions(day, code, seq, mandatory, created_at)"
-                        " VALUES (?, ?, ?, ?, ?)",
-                        (day, s.code, s.seq, int(s.mandatory), _now()),
-                    )
-                    for ex_code, amount in s.estimates.items():
+        view = app.state.plan_cache.view()
+        try:
+            with tx(conn):
+                existing = conn.execute(
+                    "SELECT COUNT(*) AS n FROM sessions WHERE day = ?", (day,)
+                ).fetchone()["n"]
+                if existing + len(body) > MAX_SESSIONS_PER_DAY:
+                    raise HTTPException(400, f"当天场次累计不得超过 {MAX_SESSIONS_PER_DAY} 场")
+                try:
+                    for s in body:
                         conn.execute(
-                            "INSERT INTO session_estimates(day, session_code, exhibit_code, amount)"
-                            " VALUES (?, ?, ?, ?)",
-                            (day, s.code, ex_code, amount),
+                            "INSERT INTO sessions(day, code, seq, mandatory, created_at)"
+                            " VALUES (?, ?, ?, ?, ?)",
+                            (day, s.code, s.seq, int(s.mandatory), _now()),
                         )
-            except sqlite3.IntegrityError as e:
-                raise HTTPException(409, f"场次编码或顺序与已有场次冲突: {e}")
-            result = _replan(conn, day)
+                        for ex_code, amount in s.estimates.items():
+                            conn.execute(
+                                "INSERT INTO session_estimates(day, session_code, exhibit_code, amount)"
+                                " VALUES (?, ?, ?, ?)",
+                                (day, s.code, ex_code, amount),
+                            )
+                except sqlite3.IntegrityError as e:
+                    raise HTTPException(409, f"场次编码或顺序与已有场次冲突: {e}")
+                result = _replan(conn, day, view)
+            app.state.plan_cache.commit_view(view)
+        except Exception:
+            app.state.plan_cache.discard_view(view)
+            raise
+        # 待排场次变化，条件指纹随之改变，旧缓存表不会再被命中；新计划用新指纹建表
         return {"day": day, "created": len(body), "plan_result": result}
 
     @app.get("/sessions", response_model=list[SessionOut], tags=["sessions"])
@@ -332,59 +380,72 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         """
         if body.amounts is not None and any(v < 0 for v in body.amounts.values()):
             raise HTTPException(400, "实测读数不能为负")
-        with tx(conn):
-            session = conn.execute(
-                "SELECT * FROM sessions WHERE day = ? AND code = ?", (day, body.session_code)
-            ).fetchone()
-            if session is None:
-                raise HTTPException(404, f"当天不存在场次 {body.session_code}")
-            exhibits = _load_exhibits(conn)
-            if body.amounts is not None:
-                unknown = set(body.amounts) - set(exhibits)
-                if unknown:
-                    raise HTTPException(400, f"读数引用了未登记的展品: {sorted(unknown)}")
+        view = app.state.plan_cache.view()
+        try:
+            with tx(conn):
+                session = conn.execute(
+                    "SELECT * FROM sessions WHERE day = ? AND code = ?", (day, body.session_code)
+                ).fetchone()
+                if session is None:
+                    raise HTTPException(404, f"当天不存在场次 {body.session_code}")
+                exhibits = _load_exhibits(conn)
+                if body.amounts is not None:
+                    unknown = set(body.amounts) - set(exhibits)
+                    if unknown:
+                        raise HTTPException(400, f"读数引用了未登记的展品: {sorted(unknown)}")
 
-            prev = conn.execute(
-                "SELECT * FROM lighting_records WHERE day = ? AND session_code = ? AND active = 1",
-                (day, body.session_code),
-            ).fetchone()
-            replaced = None
-            if prev is not None:
-                rows = conn.execute(
-                    "SELECT exhibit_code, amount FROM record_amounts WHERE record_id = ?",
-                    (prev["id"],),
-                ).fetchall()
-                replaced = {
-                    "record_id": prev["id"],
-                    "kind": prev["kind"],
-                    "amounts": {r["exhibit_code"]: float(r["amount"]) for r in rows},
-                }
-                conn.execute("UPDATE lighting_records SET active = 0 WHERE id = ?", (prev["id"],))
-
-            if body.amounts is None:
-                kind = "estimated"
-                rows = conn.execute(
-                    "SELECT exhibit_code, amount FROM session_estimates WHERE day = ? AND session_code = ?",
+                prev = conn.execute(
+                    "SELECT * FROM lighting_records WHERE day = ? AND session_code = ? AND active = 1",
                     (day, body.session_code),
-                ).fetchall()
-                amounts = {r["exhibit_code"]: float(r["amount"]) for r in rows}
-            else:
-                kind = "actual"
-                amounts = {k: float(v) for k, v in body.amounts.items()}
+                ).fetchone()
+                replaced = None
+                if prev is not None:
+                    rows = conn.execute(
+                        "SELECT exhibit_code, amount FROM record_amounts WHERE record_id = ?",
+                        (prev["id"],),
+                    ).fetchall()
+                    replaced = {
+                        "record_id": prev["id"],
+                        "kind": prev["kind"],
+                        "amounts": {r["exhibit_code"]: float(r["amount"]) for r in rows},
+                    }
+                    conn.execute("UPDATE lighting_records SET active = 0 WHERE id = ?", (prev["id"],))
+                prev_amounts = replaced["amounts"] if replaced is not None else {}
 
-            cur = conn.execute(
-                "INSERT INTO lighting_records(day, session_code, kind, note, active, created_at)"
-                " VALUES (?, ?, ?, ?, 1, ?)",
-                (day, body.session_code, kind, body.note, _now()),
-            )
-            record_id = cur.lastrowid
-            for ex_code, amount in amounts.items():
-                conn.execute(
-                    "INSERT INTO record_amounts(record_id, exhibit_code, amount) VALUES (?, ?, ?)",
-                    (record_id, ex_code, amount),
+                if body.amounts is None:
+                    kind = "estimated"
+                    rows = conn.execute(
+                        "SELECT exhibit_code, amount FROM session_estimates WHERE day = ? AND session_code = ?",
+                        (day, body.session_code),
+                    ).fetchall()
+                    amounts = {r["exhibit_code"]: float(r["amount"]) for r in rows}
+                else:
+                    kind = "actual"
+                    amounts = {k: float(v) for k, v in body.amounts.items()}
+
+                cur = conn.execute(
+                    "INSERT INTO lighting_records(day, session_code, kind, note, active, created_at)"
+                    " VALUES (?, ?, ?, ?, 1, ?)",
+                    (day, body.session_code, kind, body.note, _now()),
                 )
-            plan_result = _replan(conn, day)
-            usage = _usage(conn, day)
+                record_id = cur.lastrowid
+                for ex_code, amount in amounts.items():
+                    conn.execute(
+                        "INSERT INTO record_amounts(record_id, exhibit_code, amount) VALUES (?, ?, ?)",
+                        (record_id, ex_code, amount),
+                    )
+                # 本次记账导致已用量变化的展品（旧扣量与新读数按 EPS 比对）
+                changed = {
+                    c for c in set(prev_amounts) | set(amounts)
+                    if abs(prev_amounts.get(c, 0.0) - amounts.get(c, 0.0)) > EPS
+                }
+                plan_result = _replan(conn, day, view, changed)
+                usage = _usage(conn, day)
+            app.state.plan_cache.commit_view(view)
+        except Exception:
+            # 事务已回滚，暂存断点表一并丢弃：失败请求的数据不得影响后续排程
+            app.state.plan_cache.discard_view(view)
+            raise
         return {
             "record_id": record_id,
             "day": day,

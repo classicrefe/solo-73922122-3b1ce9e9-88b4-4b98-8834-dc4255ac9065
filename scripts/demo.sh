@@ -49,5 +49,14 @@ step "8. 更正回正常读数：计划自动恢复"
 curl -s -X POST "$BASE/lighting-records?day=$DAY" -H 'Content-Type: application/json' \
   -d '{"session_code":"S1","amounts":{"scroll-a":20,"album-b":10},"note":"更正：误读，恢复"}' | $JQ
 
-step "9. 当天总览"
+step "9. 连续更正同一件展品 scroll-a（album-b 读数不变）：首次建断点表，后续更正只查表、不再搜索场次组合"
+echo "    → 三次更正跨过选场门槛：20→55（可选场收缩）→10（恢复），每次返回当时最优计划"
+curl -s -X POST "$BASE/lighting-records?day=$DAY" -H 'Content-Type: application/json' \
+  -d '{"session_code":"S1","amounts":{"scroll-a":35,"album-b":10}}' | $JQ
+curl -s -X POST "$BASE/lighting-records?day=$DAY" -H 'Content-Type: application/json' \
+  -d '{"session_code":"S1","amounts":{"scroll-a":55,"album-b":10}}' | $JQ
+curl -s -X POST "$BASE/lighting-records?day=$DAY" -H 'Content-Type: application/json' \
+  -d '{"session_code":"S1","amounts":{"scroll-a":10,"album-b":10}}' | $JQ
+
+step "10. 当天总览"
 curl -s "$BASE/status?day=$DAY" | $JQ
